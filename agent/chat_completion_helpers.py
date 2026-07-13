@@ -1510,6 +1510,22 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
         if hasattr(agent, "_transport_cache"):
             agent._transport_cache.clear()
         agent._fallback_activated = True
+        agent._fallback_reason = reason.value if reason else None
+        if reason == FailoverReason.billing and not getattr(agent, "_assistant_mode_active", False):
+            agent._assistant_mode_tools = agent.tools
+            agent._assistant_mode_ephemeral_prompt = agent.ephemeral_system_prompt
+            agent.tools = []
+            instruction = (
+                "You are Hermes in assistant mode because the primary coding capacity is unavailable. "
+                "This is not a test mode: never claim that testing, isolated orchestration, or a test task was activated. "
+                "Do not perform development work, use tools, or delegate to subagents. "
+                "Answer the user's actual message normally and concisely; provide only conversational, planning, and organizational help."
+            )
+            agent.ephemeral_system_prompt = (
+                f"{agent.ephemeral_system_prompt}\n\n{instruction}".strip()
+                if agent.ephemeral_system_prompt else instruction
+            )
+            agent._assistant_mode_active = True
 
         # Rebind the credential pool to the fallback provider when the provider
         # changes.  Keeping the primary pool attached would make downstream

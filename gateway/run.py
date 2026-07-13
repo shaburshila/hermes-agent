@@ -58,6 +58,7 @@ from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 from agent.i18n import t
 from hermes_cli.config import cfg_get
 from hermes_cli.fallback_config import get_fallback_chain
+from gateway.availability_mode import AvailabilityMode
 
 # --- Agent cache tuning ---------------------------------------------------
 # Bounds the per-session AIAgent cache to prevent unbounded growth in
@@ -11731,6 +11732,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 persist_user_timestamp=persist_user_timestamp,
             )
 
+            if source.platform == Platform.TELEGRAM:
+                if not hasattr(self, "_availability_mode"):
+                    self._availability_mode = AvailabilityMode()
+                await self._availability_mode.update(
+                    self.adapters.get(source.platform), source.chat_id,
+                    bool(agent_result.get("assistant_mode")),
+                )
+
             # Stop persistent typing indicator now that the agent is done
             try:
                 _typing_adapter = self._adapter_for_source(source)
@@ -19123,6 +19132,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 _output_toks = getattr(_agent, "session_completion_tokens", 0)
                 _context_length = getattr(_agent.context_compressor, "context_length", 0) or 0
             _resolved_model = getattr(_agent, "model", None) if _agent else None
+            _assistant_mode = bool(getattr(_agent, "_assistant_mode_active", False)) if _agent else False
 
             # Sync session_id immediately after run_conversation(). Compression
             # can rotate before a follow-up model call fails; the failure return
@@ -19251,6 +19261,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     "output_tokens": _output_toks,
                     "model": _resolved_model,
                     "context_length": _context_length,
+                    "assistant_mode": _assistant_mode,
                 }
             
             # Scan tool results for MEDIA:<path> tags that need to be delivered
@@ -19365,6 +19376,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # self-persisted (it didn't — see codex_runtime.py).  Default
                 # True preserves the skip-db behaviour for the standard runtime.
                 "agent_persisted": (result_holder[0].get("agent_persisted", True) if result_holder[0] else True),
+                "assistant_mode": _assistant_mode,
             }
         
         # Start progress message sender if enabled. Gate on needs_progress_queue
