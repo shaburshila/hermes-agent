@@ -193,6 +193,17 @@ TOOLSETS = {
         "tools": ["read_file", "write_file", "patch", "search_files"],
         "includes": []
     },
+
+    # Deliberately isolated profile surface: no generic terminal, file writes,
+    # MCP, credentials, network tools, or task-routing capabilities.
+    "security_review": {
+        "description": "Read-only inspection and fixed-policy no-network security scanners",
+        "tools": [
+            "security_list_projects", "security_read_file", "security_git_inspect",
+            "security_run_scanner", "security_assess_findings",
+        ],
+        "includes": []
+    },
     
     "tts": {
         "description": "Text-to-speech: convert text to audio with Edge TTS (free), ElevenLabs, OpenAI, or xAI",
