@@ -233,6 +233,10 @@ DEFAULT_CRASH_GRACE_SECONDS = 30
 # conventional "temporary failure, retry later" code, and well clear of the
 # 0/1/2 codes the worker uses for success / generic failure / usage error.
 KANBAN_RATE_LIMIT_EXIT_CODE = 75
+# Primary provider/model/auth failure before a worker can take a terminal
+# Kanban action.  Separate this from rc=0 protocol violations and retryable
+# quota exhaustion so the dispatcher can create one durable capability block.
+KANBAN_CAPABILITY_EXIT_CODE = 76
 
 
 def _resolve_crash_grace_seconds() -> int:
@@ -4190,6 +4194,91 @@ def complete_task(
     return True
 
 
+def handoff_to_review(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    reviewer_assignee: str,
+    reason: str,
+    expected_run_id: Optional[int] = None,
+) -> str:
+    """Complete an implementation and create one independent review task.
+
+    The canonical card stays owned by its implementer and becomes terminal
+    before review dispatch.  A distinct, idempotent review task prevents a
+    second implementation run and self-review routing.
+    """
+    implementation = get_task(conn, task_id)
+    if implementation is None:
+        raise ValueError(f"unknown task {task_id}")
+    reviewer = _canonical_assignee(reviewer_assignee)
+    if not reviewer:
+        raise ValueError("reviewer_assignee is required")
+    if reviewer == implementation.assignee:
+        raise ValueError("reviewer_assignee must differ from implementation assignee")
+    try:
+        from hermes_cli.profiles import profile_exists
+        if not profile_exists(reviewer):
+            raise ValueError(f"reviewer profile does not exist: {reviewer}")
+    except ImportError:
+        pass
+
+    key = f"review-handoff:{task_id}"
+    existing = conn.execute(
+        "SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived'", (key,)
+    ).fetchone()
+    if existing:
+        return str(existing["id"])
+    if implementation.status != "running":
+        raise ValueError(f"task {task_id} is {implementation.status!r}, expected 'running'")
+
+    # Create the child before completing the scratch-backed implementation.
+    # complete_task may clean up a scratch workspace once it has no active
+    # children; making the review task a child first preserves that workspace
+    # for the reviewer and lets normal dependency promotion activate it.
+    review_id = create_task(
+        conn,
+        title=f"Review: {implementation.title}",
+        body=(f"Independent review of canonical implementation `{task_id}`.\n\n"
+              f"Handoff reason: {reason.strip() or 'review required'}.\n"
+              "Do not reopen or reassign the completed implementation card."),
+        assignee=reviewer,
+        workspace_kind=implementation.workspace_kind,
+        workspace_path=implementation.workspace_path,
+        branch_name=implementation.branch_name,
+        tenant=implementation.tenant,
+        priority=implementation.priority,
+        idempotency_key=key,
+        skills=["github-code-review"],
+        parents=[task_id],
+    )
+    # A review handoff is one user-facing workflow. Carry every existing
+    # notifier subscription to the reviewer-owned card so its terminal result
+    # reaches the original requester too. add_notify_sub is idempotent.
+    for sub in list_notify_subs(conn, task_id):
+        add_notify_sub(
+            conn,
+            task_id=review_id,
+            platform=sub["platform"],
+            chat_id=sub["chat_id"],
+            thread_id=sub.get("thread_id"),
+            user_id=sub.get("user_id"),
+            notifier_profile=sub.get("notifier_profile"),
+        )
+    if not complete_task(
+        conn, task_id,
+        summary=f"implementation complete; review handoff: {reason}",
+        expected_run_id=expected_run_id,
+    ):
+        raise ValueError("implementation completion was rejected")
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, "implementation_complete",
+            {"review_task_id": review_id, "reviewer": reviewer, "reason": reason},
+        )
+    return review_id
+
+
 # ---------------------------------------------------------------------------
 # Workspace / tmux cleanup
 # ---------------------------------------------------------------------------
@@ -6041,6 +6130,8 @@ def _classify_worker_exit(pid: int) -> "tuple[str, Optional[int]]":
                 return ("clean_exit", 0)
             if code == KANBAN_RATE_LIMIT_EXIT_CODE:
                 return ("rate_limited", code)
+            if code == KANBAN_CAPABILITY_EXIT_CODE:
+                return ("capability", code)
             return ("nonzero_exit", code)
         if os.WIFSIGNALED(raw):
             return ("signaled", os.WTERMSIG(raw))
@@ -6665,6 +6756,15 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                     "claimer": row["claim_lock"],
                     "exit_code": code,
                 }
+            elif kind == "capability":
+                protocol_violation = False
+                error_text = f"pid {pid} exited with primary provider/model capability failure"
+                event_kind = "capability"
+                event_payload = {
+                    "pid": pid,
+                    "claimer": row["claim_lock"],
+                    "exit_code": code,
+                }
             else:
                 protocol_violation = False
                 if kind == "nonzero_exit":
@@ -6679,18 +6779,21 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                     event_payload["exit_kind"] = kind
                     event_payload["exit_code"] = code
 
+            target_status = "blocked" if kind == "capability" else "ready"
             cur = conn.execute(
-                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+                "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
-                (row["id"], pid, row["claim_lock"]),
+                (target_status, row["id"], pid, row["claim_lock"]),
             )
             if cur.rowcount == 1:
                 # Rate-limited requeues are a clean release, not a crash —
                 # record the run outcome as ``rate_limited`` so the board
                 # history doesn't show a phantom crash for a quota wall.
-                _run_outcome = "rate_limited" if rate_limited_exit else "crashed"
+                _run_outcome = "rate_limited" if rate_limited_exit else (
+                    "capability" if kind == "capability" else "crashed"
+                )
                 run_id = _end_run(
                     conn, row["id"],
                     outcome=_run_outcome, status=_run_outcome,
@@ -6713,7 +6816,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                         (error_text[:500], row["id"]),
                     )
                     rate_limited.append(row["id"])
-                else:
+                elif kind != "capability":
                     crashed.append(row["id"])
                     crash_details.append(
                         (row["id"], pid, row["claim_lock"],

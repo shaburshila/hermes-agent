@@ -15767,7 +15767,8 @@ def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str) -> None:
     def _block(reason: str) -> None:
         c = _kb.connect()
         try:
-            _kb.block_task(c, task_id, reason=reason)
+            kind = "capability" if reason.startswith("capability:") else "needs_input"
+            _kb.block_task(c, task_id, reason=reason, kind=kind)
         finally:
             try:
                 c.close()
@@ -16262,6 +16263,16 @@ def main(
                                         KANBAN_RATE_LIMIT_EXIT_CODE as _RL_CODE,
                                     )
                                     _exit_code = _RL_CODE
+                                except Exception:
+                                    _exit_code = 1
+                            elif os.environ.get("HERMES_KANBAN_TASK") and result.get(
+                                "failure_reason"
+                            ) in ("auth", "provider", "model"):
+                                try:
+                                    from hermes_cli.kanban_db import (
+                                        KANBAN_CAPABILITY_EXIT_CODE as _CAP_CODE,
+                                    )
+                                    _exit_code = _CAP_CODE
                                 except Exception:
                                     _exit_code = 1
                         sys.exit(_exit_code)

@@ -731,6 +731,71 @@ def test_block_happy_path(worker_env):
         conn.close()
 
 
+def test_review_required_block_handoffs_to_qa_and_preserves_subscribers(
+    monkeypatch, worker_env,
+):
+    """The public block path creates one QA-owned review card, not a backend rerun."""
+    from hermes_cli import kanban_db as kb
+    from tools import kanban_tools as kt
+
+    monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: True)
+    conn = kb.connect()
+    try:
+        kb.add_notify_sub(
+            conn,
+            task_id=worker_env,
+            platform="telegram",
+            chat_id="chat-42",
+            thread_id="thread-7",
+            user_id="user-9",
+            notifier_profile="default",
+        )
+    finally:
+        conn.close()
+
+    out = kt._handle_block({"reason": "review-required: inspect the implementation"})
+    payload = json.loads(out)
+    assert payload["ok"] is True
+    review_id = payload["review_task_id"]
+
+    # Replays must reuse the same immutable review target.
+    replay = json.loads(kt._handle_block({"reason": "review-required: retry"}))
+    assert replay["ok"] is True
+    assert replay["review_task_id"] == review_id
+
+    conn = kb.connect()
+    try:
+        canonical = kb.get_task(conn, worker_env)
+        review = kb.get_task(conn, review_id)
+        assert canonical.status == "done"
+        assert canonical.assignee == "test-worker"
+        assert review.status == "ready"
+        assert review.assignee == "qa"
+        assert "canonical implementation" in review.body
+
+        # Exercise the dispatcher after the *public* API route: only the
+        # reviewer card may be claimed/spawned, never the completed backend
+        # implementation. This also proves replay did not create a duplicate.
+        spawned: list[tuple[str, str]] = []
+        dispatch = kb.dispatch_once(
+            conn,
+            spawn_fn=lambda task, workspace, board=None: (
+                spawned.append((task.id, task.assignee)) or 123
+            ),
+        )
+        assert [task_id for task_id, *_ in dispatch.spawned] == [review_id]
+        assert spawned == [(review_id, "qa")]
+        assert len(kb.list_tasks(conn, assignee="qa")) == 1
+
+        review_subs = kb.list_notify_subs(conn, review_id)
+        canonical_subs = kb.list_notify_subs(conn, worker_env)
+        assert [{k: v for k, v in sub.items() if k != "task_id"} for sub in review_subs] == [
+            {k: v for k, v in sub.items() if k != "task_id"} for sub in canonical_subs
+        ]
+    finally:
+        conn.close()
+
+
 def test_block_rejects_empty_reason(worker_env):
     from tools import kanban_tools as kt
     for bad in ["", "   ", None]:

@@ -1696,6 +1696,20 @@ def run_kanban_goal_loop(
         # via kanban_complete / kanban_block, not by parking), so a WAIT
         # verdict is treated as CONTINUE here.
         verdict, reason, _parse_failed, _wait = judge_goal(goal_text, last_response)
+        # Interactive /goal intentionally fails open on judge faults. A
+        # kanban worker instead has a durable card on which to surface an
+        # actionable provider/auth/billing capability failure; continuing
+        # would only burn budget and risk downstream fan-out.
+        if reason.startswith("judge error:"):
+            capability_reason = (
+                f"capability: auxiliary goal judge unavailable ({_truncate(reason, 300)})"
+            )
+            _log(f"kanban goal loop: task {task_id} {capability_reason}; blocking")
+            try:
+                block_fn(capability_reason)
+            except Exception as exc:
+                _log(f"kanban goal loop: block_fn failed ({exc})")
+            return {"outcome": "blocked_capability", "turns_used": turns_used, "reason": capability_reason}
         if verdict == "wait":
             verdict = "continue"
         _log(f"kanban goal loop: turn {turns_used}/{max_turns} verdict={verdict} reason={_truncate(reason, 120)}")

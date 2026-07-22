@@ -4492,6 +4492,34 @@ def test_detect_crashed_workers_nonzero_exit_uses_default_limit(kanban_home):
         conn.close()
 
 
+def test_detect_crashed_workers_capability_exit_blocks_without_protocol_violation(kanban_home):
+    """Provider/bootstrap failures are capability blocks, not worker protocol errors."""
+    import hermes_cli.kanban_db as _kb
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="provider unavailable", assignee="worker")
+        host_prefix = _kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, tid, claimer=f"{host_prefix}:mock")
+        fake_pid = 999996
+        kb._set_worker_pid(conn, tid, fake_pid)
+        _kb._record_worker_exit(fake_pid, _kb.KANBAN_CAPABILITY_EXIT_CODE << 8)
+        original_alive = _kb._pid_alive
+        _kb._pid_alive = lambda _pid: False
+        try:
+            kb.detect_crashed_workers(conn)
+        finally:
+            _kb._pid_alive = original_alive
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "blocked"
+        kinds = [event.kind for event in kb.list_events(conn, tid)]
+        assert "capability" in kinds
+        assert "protocol_violation" not in kinds
+        assert "gave_up" not in kinds
+    finally:
+        conn.close()
+
+
 def test_reclaim_task_clears_failure_counter(kanban_home):
     """Operator reclaim wipes the counter so the next retry gets a fresh
     budget."""
