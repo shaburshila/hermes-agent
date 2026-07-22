@@ -245,6 +245,29 @@ def test_loop_blocks_on_budget_exhaustion(monkeypatch):
     assert "turn budget" in blocked["reason"].lower()
 
 
+def test_loop_blocks_capability_error_without_continuation(monkeypatch):
+    """A judge/provider failure is actionable infra state, not more work."""
+    _patch_judge(monkeypatch, ["continue"])
+    monkeypatch.setattr(
+        goals,
+        "judge_goal",
+        lambda *_args, **_kwargs: ("continue", "judge error: APIStatusError 402", False, None),
+    )
+    blocked = {}
+
+    res = goals.run_kanban_goal_loop(
+        task_id="t-capability",
+        goal_text="task",
+        run_turn=lambda _prompt: pytest.fail("must not continue after infra failure"),
+        task_status_fn=lambda: "running",
+        block_fn=lambda reason: blocked.update(reason=reason),
+        first_response="started",
+    )
+
+    assert res["outcome"] == "blocked_capability"
+    assert "capability" in blocked["reason"].lower()
+
+
 def test_loop_finalize_nudge_when_judge_done_but_open(monkeypatch):
     # Judge says done, but worker never terminated → one finalize nudge,
     # then worker completes.
