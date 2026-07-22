@@ -4190,6 +4190,73 @@ def complete_task(
     return True
 
 
+def handoff_to_review(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    reviewer_assignee: str,
+    reason: str,
+    expected_run_id: Optional[int] = None,
+) -> str:
+    """Complete an implementation and create one independent review task.
+
+    The canonical card stays owned by its implementer and becomes terminal
+    before review dispatch.  A distinct, idempotent review task prevents a
+    second implementation run and self-review routing.
+    """
+    implementation = get_task(conn, task_id)
+    if implementation is None:
+        raise ValueError(f"unknown task {task_id}")
+    reviewer = _canonical_assignee(reviewer_assignee)
+    if not reviewer:
+        raise ValueError("reviewer_assignee is required")
+    if reviewer == implementation.assignee:
+        raise ValueError("reviewer_assignee must differ from implementation assignee")
+    try:
+        from hermes_cli.profiles import profile_exists
+        if not profile_exists(reviewer):
+            raise ValueError(f"reviewer profile does not exist: {reviewer}")
+    except ImportError:
+        pass
+
+    key = f"review-handoff:{task_id}"
+    existing = conn.execute(
+        "SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived'", (key,)
+    ).fetchone()
+    if existing:
+        return str(existing["id"])
+    if implementation.status != "running":
+        raise ValueError(f"task {task_id} is {implementation.status!r}, expected 'running'")
+    if not complete_task(
+        conn, task_id,
+        summary=f"implementation complete; review handoff: {reason}",
+        expected_run_id=expected_run_id,
+    ):
+        raise ValueError("implementation completion was rejected")
+
+    review_id = create_task(
+        conn,
+        title=f"Review: {implementation.title}",
+        body=(f"Independent review of canonical implementation `{task_id}`.\n\n"
+              f"Handoff reason: {reason.strip() or 'review required'}.\n"
+              "Do not reopen or reassign the completed implementation card."),
+        assignee=reviewer,
+        workspace_kind=implementation.workspace_kind,
+        workspace_path=implementation.workspace_path,
+        branch_name=implementation.branch_name,
+        tenant=implementation.tenant,
+        priority=implementation.priority,
+        idempotency_key=key,
+        skills=["github-code-review"],
+    )
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, "implementation_complete",
+            {"review_task_id": review_id, "reviewer": reviewer, "reason": reason},
+        )
+    return review_id
+
+
 # ---------------------------------------------------------------------------
 # Workspace / tmux cleanup
 # ---------------------------------------------------------------------------
