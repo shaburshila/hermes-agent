@@ -706,6 +706,26 @@ def _handle_block(args: dict, **kw) -> str:
         # and `transient` (or an unset kind) route back through
         # kanban_complete, which the judge now gates.
         task = kb.get_task(conn, tid)
+        # ``review-required:`` used to park the canonical implementation in
+        # ``blocked``. That made the dispatcher rerun its original assignee
+        # instead of a reviewer. Keep the public tool spelling, but route it
+        # through the sole review-handoff primitive.
+        if reason.lstrip().lower().startswith("review-required:"):
+            review_id = kb.handoff_to_review(
+                conn,
+                tid,
+                reviewer_assignee="qa",
+                reason=reason,
+                expected_run_id=_worker_run_id(tid),
+            )
+            review = kb.get_task(conn, review_id)
+            return _ok(
+                task_id=tid,
+                review_task_id=review_id,
+                status="done",
+                review_status=review.status if review else None,
+                reviewer_assignee=review.assignee if review else "qa",
+            )
         if (
             task
             and task.goal_mode

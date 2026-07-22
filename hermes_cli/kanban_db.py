@@ -4231,13 +4231,11 @@ def handoff_to_review(
         return str(existing["id"])
     if implementation.status != "running":
         raise ValueError(f"task {task_id} is {implementation.status!r}, expected 'running'")
-    if not complete_task(
-        conn, task_id,
-        summary=f"implementation complete; review handoff: {reason}",
-        expected_run_id=expected_run_id,
-    ):
-        raise ValueError("implementation completion was rejected")
 
+    # Create the child before completing the scratch-backed implementation.
+    # complete_task may clean up a scratch workspace once it has no active
+    # children; making the review task a child first preserves that workspace
+    # for the reviewer and lets normal dependency promotion activate it.
     review_id = create_task(
         conn,
         title=f"Review: {implementation.title}",
@@ -4252,7 +4250,27 @@ def handoff_to_review(
         priority=implementation.priority,
         idempotency_key=key,
         skills=["github-code-review"],
+        parents=[task_id],
     )
+    # A review handoff is one user-facing workflow. Carry every existing
+    # notifier subscription to the reviewer-owned card so its terminal result
+    # reaches the original requester too. add_notify_sub is idempotent.
+    for sub in list_notify_subs(conn, task_id):
+        add_notify_sub(
+            conn,
+            task_id=review_id,
+            platform=sub["platform"],
+            chat_id=sub["chat_id"],
+            thread_id=sub.get("thread_id"),
+            user_id=sub.get("user_id"),
+            notifier_profile=sub.get("notifier_profile"),
+        )
+    if not complete_task(
+        conn, task_id,
+        summary=f"implementation complete; review handoff: {reason}",
+        expected_run_id=expected_run_id,
+    ):
+        raise ValueError("implementation completion was rejected")
     with write_txn(conn):
         _append_event(
             conn, task_id, "implementation_complete",
