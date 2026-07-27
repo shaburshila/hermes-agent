@@ -207,6 +207,9 @@ class TestWebExtractTavily:
         _reset_for_tests()
 
     def test_extract_dispatches_to_tavily(self):
+        async def _safe_url(_url):
+            return True
+
         mock_response = MagicMock()
         mock_response.json.return_value = {
             "results": [{"url": "https://example.com", "raw_content": "Extracted content", "title": "Page"}]
@@ -214,6 +217,7 @@ class TestWebExtractTavily:
         mock_response.raise_for_status = MagicMock()
 
         with patch("tools.web_tools._get_backend", return_value="tavily"), \
+             patch("tools.web_tools.async_is_safe_url", side_effect=_safe_url), \
              patch.dict(os.environ, {"TAVILY_API_KEY": "tvly-test"}), \
              patch("tools.web_tools.httpx.post", return_value=mock_response):
             from tools.web_tools import web_extract_tool

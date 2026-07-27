@@ -367,6 +367,9 @@ class TestDispatchersTriggerPluginDiscovery:
 
         restore = self._clear_registry()
         try:
+            async def _safe_url(_url):
+                return True
+
             class FakeFirecrawl(WebSearchProvider):
                 @property
                 def name(self) -> str:
@@ -412,6 +415,7 @@ class TestDispatchersTriggerPluginDiscovery:
                 web_tools, "_load_web_config",
                 lambda: {"extract_backend": "firecrawl"},
             )
+            monkeypatch.setattr(web_tools, "async_is_safe_url", _safe_url)
             # Sanity: registry IS empty before the tool call.
             assert web_search_registry.get_provider("firecrawl") is None
 

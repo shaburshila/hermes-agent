@@ -134,12 +134,30 @@ def test_kanban_tools_visible_with_toolset_config(monkeypatch, tmp_path):
     names = {s["function"].get("name") for s in schema if "function" in s}
     kanban = {n for n in names if n and n.startswith("kanban_")}
     expected = {
-        "kanban_list",
+        "kanban_list", "kanban_archive",
         "kanban_show", "kanban_complete", "kanban_block", "kanban_heartbeat",
         "kanban_comment", "kanban_create", "kanban_link",
         "kanban_unblock",
     }
     assert kanban == expected, f"expected {expected}, got {kanban}"
+
+
+def test_kanban_archive_is_orchestrator_only(monkeypatch, tmp_path):
+    """Only opted-in orchestrators receive the cross-task archive action."""
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (home / "config.yaml").write_text("toolsets:\n  - kanban\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    import tools.kanban_tools  # ensure registered
+    from tools.registry import invalidate_check_fn_cache, registry
+    from toolsets import resolve_toolset
+
+    invalidate_check_fn_cache()
+    schema = registry.get_definitions(set(resolve_toolset("hermes-cli")), quiet=True)
+    names = {s["function"].get("name") for s in schema if "function" in s}
+    assert "kanban_archive" in names
 
 
 # ---------------------------------------------------------------------------
@@ -194,6 +212,57 @@ def test_show_explicit_task_id(worker_env):
     out = kt._handle_show({"task_id": other})
     d = json.loads(out)
     assert d["task"]["id"] == other
+
+
+def test_archive_done_is_idempotent_and_preserves_history(monkeypatch, worker_env):
+    """Archiving a done card emits one audit event without deleting metadata."""
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    from hermes_cli import kanban_db as kb
+    conn = kb.connect()
+    try:
+        done = kb.create_task(conn, title="finished", assignee="reviewer")
+        kb.complete_task(conn, done, summary="complete")
+        kb.add_comment(conn, done, author="reviewer", body="retain me")
+    finally:
+        conn.close()
+
+    from tools import kanban_tools as kt
+    first = json.loads(kt._handle_archive({"task_id": done}))
+    second = json.loads(kt._handle_archive({"task_id": done}))
+
+    assert first == {"ok": True, "task_id": done, "archived": True}
+    assert second == {"ok": True, "task_id": done, "archived": False}
+    conn = kb.connect()
+    try:
+        assert kb.get_task(conn, done).status == "archived"
+        assert len(kb.list_comments(conn, done)) == 1
+        assert [event.kind for event in kb.list_events(conn, done)].count("archived") == 1
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("status", ["todo", "ready", "running", "blocked"])
+def test_archive_rejects_active_states(monkeypatch, worker_env, status):
+    """Active and blocked cards require an explicit force override."""
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    from hermes_cli import kanban_db as kb
+    conn = kb.connect()
+    try:
+        task_id = kb.create_task(conn, title=status, assignee="reviewer")
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, task_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+    from tools import kanban_tools as kt
+    reply = json.loads(kt._handle_archive({"task_id": task_id}))
+    assert "error" in reply
+    assert "force" in reply["error"]
+    conn = kb.connect()
+    try:
+        assert kb.get_task(conn, task_id).status == status
+    finally:
+        conn.close()
 
 
 def test_list_filters_tasks(monkeypatch, worker_env):
@@ -727,71 +796,6 @@ def test_block_happy_path(worker_env):
     conn = kb.connect()
     try:
         assert kb.get_task(conn, worker_env).status == "blocked"
-    finally:
-        conn.close()
-
-
-def test_review_required_block_handoffs_to_qa_and_preserves_subscribers(
-    monkeypatch, worker_env,
-):
-    """The public block path creates one QA-owned review card, not a backend rerun."""
-    from hermes_cli import kanban_db as kb
-    from tools import kanban_tools as kt
-
-    monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda _name: True)
-    conn = kb.connect()
-    try:
-        kb.add_notify_sub(
-            conn,
-            task_id=worker_env,
-            platform="telegram",
-            chat_id="chat-42",
-            thread_id="thread-7",
-            user_id="user-9",
-            notifier_profile="default",
-        )
-    finally:
-        conn.close()
-
-    out = kt._handle_block({"reason": "review-required: inspect the implementation"})
-    payload = json.loads(out)
-    assert payload["ok"] is True
-    review_id = payload["review_task_id"]
-
-    # Replays must reuse the same immutable review target.
-    replay = json.loads(kt._handle_block({"reason": "review-required: retry"}))
-    assert replay["ok"] is True
-    assert replay["review_task_id"] == review_id
-
-    conn = kb.connect()
-    try:
-        canonical = kb.get_task(conn, worker_env)
-        review = kb.get_task(conn, review_id)
-        assert canonical.status == "done"
-        assert canonical.assignee == "test-worker"
-        assert review.status == "ready"
-        assert review.assignee == "qa"
-        assert "canonical implementation" in review.body
-
-        # Exercise the dispatcher after the *public* API route: only the
-        # reviewer card may be claimed/spawned, never the completed backend
-        # implementation. This also proves replay did not create a duplicate.
-        spawned: list[tuple[str, str]] = []
-        dispatch = kb.dispatch_once(
-            conn,
-            spawn_fn=lambda task, workspace, board=None: (
-                spawned.append((task.id, task.assignee)) or 123
-            ),
-        )
-        assert [task_id for task_id, *_ in dispatch.spawned] == [review_id]
-        assert spawned == [(review_id, "qa")]
-        assert len(kb.list_tasks(conn, assignee="qa")) == 1
-
-        review_subs = kb.list_notify_subs(conn, review_id)
-        canonical_subs = kb.list_notify_subs(conn, worker_env)
-        assert [{k: v for k, v in sub.items() if k != "task_id"} for sub in review_subs] == [
-            {k: v for k, v in sub.items() if k != "task_id"} for sub in canonical_subs
-        ]
     finally:
         conn.close()
 

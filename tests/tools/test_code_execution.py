@@ -18,6 +18,7 @@ import pytest
 import json
 import os
 import socket
+import tempfile
 import time
 
 os.environ["TERMINAL_ENV"] = "local"
@@ -241,6 +242,59 @@ class TestExecuteCode(unittest.TestCase):
         self.assertEqual(result["status"], "success")
         self.assertIn("hello world", result["output"])
         self.assertEqual(result["tool_calls_made"], 0)
+
+    def test_basic_print_does_not_create_artifact_directory(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            with patch.dict(os.environ, {"TERMINAL_CWD": workspace}):
+                result = self._run('print("hello world")')
+            self.assertEqual(result["status"], "success")
+            self.assertFalse(os.path.exists(os.path.join(workspace, "artifacts")))
+
+    def test_export_artifact_persists_only_named_staged_file(self):
+        """Strict sandbox artifacts survive cleanup only via the export RPC."""
+        with tempfile.TemporaryDirectory() as workspace:
+            with patch.dict(os.environ, {"TERMINAL_CWD": workspace}):
+                result = self._run("""
+from pathlib import Path
+from hermes_tools import export_artifact
+Path("metrics.json").write_text('{"rows": 2}', encoding="utf-8")
+print(export_artifact("metrics.json"))
+""", enabled_tools=["read_file", "search_files"])
+
+            self.assertEqual(result["status"], "success", result)
+            exported = os.path.join(workspace, "artifacts", "metrics.json")
+            self.assertTrue(os.path.isfile(exported))
+            with open(exported, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), '{"rows": 2}')
+
+    def test_export_artifact_rejects_symlinked_artifact_directory(self):
+        """A pre-existing artifacts symlink must not redirect an export outside its workspace."""
+        with tempfile.TemporaryDirectory() as workspace, tempfile.TemporaryDirectory() as outside:
+            os.symlink(outside, os.path.join(workspace, "artifacts"))
+            with patch.dict(os.environ, {"TERMINAL_CWD": workspace}):
+                result = self._run("""
+from pathlib import Path
+from hermes_tools import export_artifact
+Path("owned.txt").write_text("should stay staged", encoding="utf-8")
+print(export_artifact("owned.txt"))
+""", enabled_tools=["read_file", "search_files"])
+
+            self.assertEqual(result["status"], "success", result)
+            self.assertIn("error", result["output"].lower())
+            self.assertFalse(os.path.exists(os.path.join(outside, "owned.txt")))
+
+    def test_export_artifact_rejects_traversal_and_leaves_no_output(self):
+        """Export must not turn a staged path or filename into an arbitrary write."""
+        with tempfile.TemporaryDirectory() as workspace:
+            with patch.dict(os.environ, {"TERMINAL_CWD": workspace}):
+                result = self._run("""
+from hermes_tools import export_artifact
+print(export_artifact("../outside.txt", "../escape.txt"))
+""", enabled_tools=["read_file", "search_files"])
+
+            self.assertEqual(result["status"], "success", result)
+            self.assertIn("error", result["output"].lower())
+            self.assertFalse(os.path.exists(os.path.join(workspace, "escape.txt")))
 
     def test_no_tool_call_script_does_not_wait_for_rpc_accept_timeout(self):
         """A no-tool script should not wait seconds for the idle RPC accept thread."""

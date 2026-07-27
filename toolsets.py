@@ -71,7 +71,7 @@ _HERMES_CORE_TOOLS = [
     # spawned as a kanban worker (HERMES_KANBAN_TASK env set) or the current
     # profile explicitly enables the kanban toolset. Gated via check_fn in
     # tools/kanban_tools.py.
-    "kanban_show", "kanban_list",
+    "kanban_show", "kanban_list", "kanban_archive",
     "kanban_complete", "kanban_block", "kanban_heartbeat",
     "kanban_comment", "kanban_create", "kanban_link",
     "kanban_unblock",
@@ -194,17 +194,24 @@ TOOLSETS = {
         "includes": []
     },
 
-    # Deliberately isolated profile surface: no generic terminal, file writes,
-    # MCP, credentials, network tools, or task-routing capabilities.
-    "security_review": {
-        "description": "Read-only inspection and fixed-policy no-network security scanners",
-        "tools": [
-            "security_list_projects", "security_read_file", "security_git_inspect",
-            "security_run_scanner", "security_assess_findings",
-        ],
-        "includes": []
+    # Narrow read-only project-inspection surface. Do not
+    # compose this with `file`: that toolset intentionally includes mutations.
+    "project_readonly": {
+        "description": "Read-only project context inspection",
+        "tools": ["read_file", "search_files"],
+        "includes": [],
     },
-    
+
+    # Data analysis is deliberately limited to read-only file discovery and a
+    # strict, credential-scrubbed Python execution environment.  Do not compose
+    # this with `file` or `terminal`: both expose mutations and host commands.
+    # The execute_code schema dynamically exposes only these read-only helpers.
+    "data_analyst_sandbox": {
+        "description": "Read-only CSV/JSON/table analysis in a strict sandbox",
+        "tools": ["execute_code"],
+        "includes": ["project_readonly"],
+    },
+
     "tts": {
         "description": "Text-to-speech: convert text to audio with Edge TTS (free), ElevenLabs, OpenAI, or xAI",
         "tools": ["text_to_speech"],
@@ -276,10 +283,10 @@ TOOLSETS = {
             "`kanban.dispatch_in_gateway` in config.yaml. Lets workers mark "
             "tasks done with structured handoffs, block for human input, "
             "heartbeat during long ops, comment on threads, and (for "
-            "orchestrators) list, unblock, and fan out tasks."
+            "orchestrators) list, unblock, archive, and fan out tasks."
         ),
         "tools": [
-            "kanban_show", "kanban_list", "kanban_complete", "kanban_block",
+            "kanban_show", "kanban_list", "kanban_archive", "kanban_complete", "kanban_block",
             "kanban_heartbeat", "kanban_comment",
             "kanban_create", "kanban_link",
             "kanban_unblock",

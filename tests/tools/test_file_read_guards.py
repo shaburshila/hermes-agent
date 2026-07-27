@@ -225,6 +225,40 @@ class TestDevicePathBlocking(unittest.TestCase):
 # Character-count limits
 # ---------------------------------------------------------------------------
 
+class TestMachineReadableReads(unittest.TestCase):
+    def setUp(self):
+        _read_tracker.clear()
+
+    def tearDown(self):
+        _read_tracker.clear()
+
+    @patch("tools.file_tools._get_file_ops")
+    def test_plain_format_keeps_csv_content_without_line_gutters(self, mock_ops):
+        mock_ops.return_value = _make_fake_ops(content="1|name,value\n2|alpha,3\n")
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False) as handle:
+            handle.write("placeholder\n")
+            path = handle.name
+        try:
+            result = json.loads(read_file_tool(path, format="plain", task_id="machine"))
+        finally:
+            os.unlink(path)
+
+        self.assertEqual(result["content"], "name,value\nalpha,3\n")
+        self.assertEqual(result["format"], "plain")
+
+    @patch("tools.file_tools._get_file_ops")
+    def test_default_format_preserves_line_gutters(self, mock_ops):
+        mock_ops.return_value = _make_fake_ops(content="1|name,value\n")
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False) as handle:
+            handle.write("placeholder\n")
+            path = handle.name
+        try:
+            result = json.loads(read_file_tool(path, task_id="human"))
+        finally:
+            os.unlink(path)
+
+        self.assertEqual(result["content"], "1|name,value\n")
+
 class TestCharacterCountGuard(unittest.TestCase):
     """Oversized reads are truncated on a line boundary (nearai/ironclaw#5029),
     not rejected — the model gets the head of the file plus a next_offset."""

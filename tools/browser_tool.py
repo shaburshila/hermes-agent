@@ -4443,13 +4443,11 @@ def _chromium_installed() -> bool:
        ``chromium-browser``, ``chrome``).
     3. Playwright's browser cache (current logic) — directories containing
        ``chromium-*`` or ``chromium_headless_shell-*``.
+    4. agent-browser's Chrome for Testing cache (``~/.agent-browser/browsers``).
 
-    agent-browser (0.26+) downloads Playwright's chromium / headless-shell
-    builds into ``PLAYWRIGHT_BROWSERS_PATH`` and won't start without at least
-    one of the three above being present.  Without a browser binary the CLI
-    hangs on first use until the command timeout fires (often ~30s).  Guarding
-    the tool behind this check prevents advertising a capability that will
-    fail at runtime.
+    agent-browser (0.26+) may download its own Chrome for Testing build rather
+    than Playwright's cache. Without checking both layouts the tool advertises
+    a false "browser missing" error after a successful ``agent-browser install``.
     """
     global _cached_chromium_installed
     if _cached_chromium_installed is not None:
@@ -4487,6 +4485,20 @@ def _chromium_installed() -> bool:
             if entry.startswith("chromium-") or entry.startswith(
                 "chromium_headless_shell-"
             ):
+                _cached_chromium_installed = True
+                return True
+
+    # 4. agent-browser's Chrome for Testing cache. ``agent-browser install``
+    # stores chrome-<version>/chrome here, not in the Playwright cache.
+    agent_browser_root = os.path.join(os.path.expanduser("~"), ".agent-browser", "browsers")
+    if os.path.isdir(agent_browser_root):
+        try:
+            entries = os.listdir(agent_browser_root)
+        except OSError:
+            entries = []
+        for entry in entries:
+            executable = os.path.join(agent_browser_root, entry, "chrome")
+            if entry.startswith("chrome-") and os.path.isfile(executable):
                 _cached_chromium_installed = True
                 return True
 

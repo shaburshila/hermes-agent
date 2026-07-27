@@ -1201,10 +1201,13 @@ def clear_file_ops_cache(task_id: str = None):
             _file_ops_cache.clear()
 
 
-def read_file_tool(path: str, offset: int = 1, limit: int = 500, task_id: str = "default") -> str:
-    """Read a file with pagination and line numbers."""
+def read_file_tool(path: str, offset: int = 1, limit: int = 500,
+                   format: str = "numbered", task_id: str = "default") -> str:
+    """Read a file with pagination; format='plain' removes line-number gutters."""
     try:
         offset, limit = normalize_read_pagination(offset, limit)
+        if format not in {"numbered", "plain"}:
+            return tool_error("format must be 'numbered' or 'plain'.")
 
         # ── Device path guard ─────────────────────────────────────────
         # Block paths that would hang the process (infinite output,
@@ -1365,6 +1368,16 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 500, task_id: str = 
         file_ops = _get_file_ops(task_id)
         result = file_ops.read_file(path, offset, limit)
         result_dict = result.to_dict()
+        if format == "plain" and result.content:
+            plain_lines = []
+            for rendered_line in result.content.splitlines(keepends=True):
+                body = rendered_line[:-1] if rendered_line.endswith("\n") else rendered_line
+                newline = "\n" if rendered_line.endswith("\n") else ""
+                number, separator, remainder = body.partition("|")
+                plain_lines.append((remainder if separator and number.isdigit() else body) + newline)
+            result.content = "".join(plain_lines)
+            result_dict["content"] = result.content
+            result_dict["format"] = "plain"
 
         # ── Character-count guard ─────────────────────────────────────
         # We're model-agnostic so we can't count tokens; characters are
@@ -2041,13 +2054,14 @@ def _check_file_reqs():
 
 READ_FILE_SCHEMA = {
     "name": "read_file",
-    "description": "Read a text file with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Jupyter notebooks (.ipynb), Word documents (.docx), and Excel workbooks (.xlsx) are auto-extracted to readable text. NOTE: Cannot read images or other binary files — use vision_analyze for images.",
+    "description": "Read a text file with line numbers and pagination. Use format='plain' for CSV/JSON or other machine-readable content without line-number decoration; default format='numbered' returns 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Jupyter notebooks (.ipynb), Word documents (.docx), and Excel workbooks (.xlsx) are auto-extracted to readable text. NOTE: Cannot read images or other binary files — use vision_analyze for images.",
     "parameters": {
         "type": "object",
         "properties": {
             "path": {"type": "string", "description": "Path to the file to read (absolute, relative, or ~/path)"},
             "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default: 1)", "default": 1, "minimum": 1},
-            "limit": {"type": "integer", "description": "Maximum number of lines to read (default: 500, max: 2000)", "default": 500, "maximum": 2000}
+            "limit": {"type": "integer", "description": "Maximum number of lines to read (default: 500, max: 2000)", "default": 500, "maximum": 2000},
+            "format": {"type": "string", "enum": ["numbered", "plain"], "description": "'numbered' adds LINE_NUM| gutters (default); 'plain' returns machine-readable content without gutters.", "default": "numbered"}
         },
         "required": ["path"]
     }
@@ -2144,7 +2158,7 @@ SEARCH_FILES_SCHEMA = {
 
 def _handle_read_file(args, **kw):
     tid = kw.get("task_id") or "default"
-    return read_file_tool(path=args.get("path", ""), offset=args.get("offset", 1), limit=args.get("limit", 500), task_id=tid)
+    return read_file_tool(path=args.get("path", ""), offset=args.get("offset", 1), limit=args.get("limit", 500), format=args.get("format", "numbered"), task_id=tid)
 
 
 def _handle_write_file(args, **kw):

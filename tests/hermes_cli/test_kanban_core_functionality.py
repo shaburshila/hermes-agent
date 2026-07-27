@@ -4512,8 +4512,10 @@ def test_detect_crashed_workers_capability_exit_blocks_without_protocol_violatio
 
         task = kb.get_task(conn, tid)
         assert task.status == "blocked"
-        kinds = [event.kind for event in kb.list_events(conn, tid)]
-        assert "capability" in kinds
+        events = kb.list_events(conn, tid)
+        kinds = [event.kind for event in events]
+        blocked = next(event for event in events if event.kind == "blocked")
+        assert blocked.payload["kind"] == "capability"
         assert "protocol_violation" not in kinds
         assert "gave_up" not in kinds
     finally:

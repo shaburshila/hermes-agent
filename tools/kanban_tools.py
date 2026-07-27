@@ -501,6 +501,43 @@ def _handle_list(args: dict, **kw) -> str:
         return tool_error(f"kanban_list: {e}")
 
 
+def _handle_archive(args: dict, **kw) -> str:
+    """Safely archive a terminal task without deleting its history."""
+    guard = _require_orchestrator_tool("kanban_archive")
+    if guard:
+        return guard
+    tid = args.get("task_id")
+    if not tid:
+        return tool_error("task_id is required")
+    force, bool_error = _parse_bool_arg(args, "force")
+    if bool_error:
+        return tool_error(bool_error)
+    board = args.get("board")
+    try:
+        kb, conn = _connect(board=board)
+        try:
+            task = kb.get_task(conn, tid)
+            if task is None:
+                return tool_error(f"unknown task: {tid}")
+            if task.status == "archived":
+                return _ok(task_id=tid, archived=False)
+            if task.status != "done" and not force:
+                return tool_error(
+                    f"cannot archive {tid} while status is {task.status!r}; "
+                    "only done tasks may be archived without force=true"
+                )
+            if not kb.archive_task(conn, tid):
+                return tool_error(f"could not archive {tid}")
+            return _ok(task_id=tid, archived=True)
+        finally:
+            conn.close()
+    except ValueError as e:
+        return tool_error(f"kanban_archive: {e}")
+    except Exception as e:
+        logger.exception("kanban_archive failed")
+        return tool_error(f"kanban_archive: {e}")
+
+
 def _handle_complete(args: dict, **kw) -> str:
     """Mark the current task done with a structured handoff."""
     tid = _default_task_id(args.get("task_id"))
@@ -706,26 +743,6 @@ def _handle_block(args: dict, **kw) -> str:
         # and `transient` (or an unset kind) route back through
         # kanban_complete, which the judge now gates.
         task = kb.get_task(conn, tid)
-        # ``review-required:`` used to park the canonical implementation in
-        # ``blocked``. That made the dispatcher rerun its original assignee
-        # instead of a reviewer. Keep the public tool spelling, but route it
-        # through the sole review-handoff primitive.
-        if reason.lstrip().lower().startswith("review-required:"):
-            review_id = kb.handoff_to_review(
-                conn,
-                tid,
-                reviewer_assignee="qa",
-                reason=reason,
-                expected_run_id=_worker_run_id(tid),
-            )
-            review = kb.get_task(conn, review_id)
-            return _ok(
-                task_id=tid,
-                review_task_id=review_id,
-                status="done",
-                review_status=review.status if review else None,
-                reviewer_assignee=review.assignee if review else "qa",
-            )
         if (
             task
             and task.goal_mode
@@ -1221,6 +1238,29 @@ KANBAN_LIST_SCHEMA = {
     },
 }
 
+KANBAN_ARCHIVE_SCHEMA = {
+    "name": "kanban_archive",
+    "description": (
+        "Archive a completed Kanban task without physically "
+        "deleting it. Archived tasks are hidden from kanban_list by default but remain "
+        "available with include_archived=true, including links, comments, and audit events. "
+        "The operation is idempotent. Non-done states require explicit force=true. "
+        "Orchestrator-only — dispatcher-spawned task workers never see this tool."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "task_id": {"type": "string", "description": "Task id to archive."},
+            "force": {
+                "type": "boolean",
+                "description": "Explicitly allow archiving an active or blocked task. Defaults to false.",
+            },
+            "board": _board_schema_prop(),
+        },
+        "required": ["task_id"],
+    },
+}
+
 KANBAN_COMPLETE_SCHEMA = {
     "name": "kanban_complete",
     "description": (
@@ -1635,6 +1675,15 @@ registry.register(
     handler=_handle_list,
     check_fn=_check_kanban_orchestrator_mode,
     emoji="📋",
+)
+
+registry.register(
+    name="kanban_archive",
+    toolset="kanban",
+    schema=KANBAN_ARCHIVE_SCHEMA,
+    handler=_handle_archive,
+    check_fn=_check_kanban_orchestrator_mode,
+    emoji="🗄",
 )
 
 registry.register(

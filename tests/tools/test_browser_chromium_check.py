@@ -60,8 +60,14 @@ class TestChromiumInstalled:
         (tmp_path / "chromium_headless_shell-1208").mkdir()
         assert bt._chromium_installed() is True
 
-
-
+    def test_true_when_agent_browser_chrome_present(self, monkeypatch, tmp_path):
+        browser = tmp_path / ".agent-browser" / "browsers" / "chrome-123" / "chrome"
+        browser.parent.mkdir(parents=True)
+        browser.touch()
+        monkeypatch.setattr(bt.shutil, "which", lambda _name: None)
+        monkeypatch.setattr(bt, "_chromium_search_roots", lambda: [])
+        monkeypatch.setattr(bt.os.path, "expanduser", lambda _path: str(tmp_path))
+        assert bt._chromium_installed() is True
 
     def test_result_cached(self, monkeypatch, tmp_path):
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
@@ -132,5 +138,3 @@ class TestRunBrowserCommandChromiumGuard:
     """Verify _run_browser_command fails fast (no timeout hang) when
     Chromium is missing in local mode.
     """
-
-

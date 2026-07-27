@@ -235,9 +235,9 @@ _TOOL_STUBS = {
     ),
     "read_file": (
         "read_file",
-        "path: str, offset: int = 1, limit: int = 500",
-        '"""Read a file (1-indexed lines). Returns dict with "content" and "total_lines"."""',
-        '{"path": path, "offset": offset, "limit": limit}',
+        "path: str, offset: int = 1, limit: int = 500, format: str = \"numbered\"",
+        '"""Read a file (1-indexed lines). Use format="plain" for machine-readable CSV/JSON."""',
+        '{"path": path, "offset": offset, "limit": limit, "format": format}',
     ),
     "write_file": (
         "write_file",
@@ -298,7 +298,72 @@ def generate_hermes_tools_module(enabled_tools: List[str],
     else:
         header = _UDS_TRANSPORT_HEADER
 
-    return header + "\n".join(stub_functions)
+    return header + "\n".join(stub_functions) + '''\n\ndef export_artifact(source_path: str, name: str = None):
+    \"\"\"Copy a sandbox-staged artifact to the controlled output directory.\"\"\"
+    import shutil
+    import stat
+    root = os.environ.get("HERMES_ARTIFACT_DIR", "")
+    workspace = os.environ.get("HERMES_ARTIFACT_WORKSPACE", "")
+    source = os.path.realpath(source_path)
+    staging = os.path.realpath(os.getcwd())
+    filename = name or os.path.basename(source_path)
+    expected_root = os.path.join(os.path.realpath(workspace), "artifacts")
+    if (not root or not workspace or os.path.normpath(root) != expected_root
+            or not filename or os.path.basename(filename) != filename
+            or not source.startswith(staging + os.sep)):
+        return {"error": "artifact export rejected: source and name must stay inside their allowed directories"}
+
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    try:
+        workspace_fd = os.open(workspace, os.O_RDONLY | directory | nofollow)
+        try:
+            try:
+                os.mkdir("artifacts", mode=0o700, dir_fd=workspace_fd)
+            except FileExistsError:
+                pass
+            root_fd = os.open(
+                "artifacts", os.O_RDONLY | directory | nofollow, dir_fd=workspace_fd
+            )
+        finally:
+            os.close(workspace_fd)
+    except (OSError, NotImplementedError, TypeError):
+        return {"error": "artifact export rejected: artifact directory must be a real workspace directory"}
+    try:
+        if not stat.S_ISDIR(os.fstat(root_fd).st_mode):
+            return {"error": "artifact export rejected: artifact directory must be a real workspace directory"}
+        try:
+            source_fd = os.open(source, os.O_RDONLY | nofollow)
+        except OSError:
+            return {"error": "artifact export rejected: source must be a staged regular file"}
+        try:
+            if not stat.S_ISREG(os.fstat(source_fd).st_mode):
+                return {"error": "artifact export rejected: source must be a staged regular file"}
+            try:
+                destination_fd = os.open(
+                    filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
+                    0o600, dir_fd=root_fd,
+                )
+            except FileExistsError:
+                return {"error": "artifact export rejected: destination already exists"}
+            except OSError:
+                return {"error": "artifact export rejected: destination could not be created"}
+            try:
+                with os.fdopen(source_fd, "rb", closefd=False) as input_file, \\
+                     os.fdopen(destination_fd, "wb", closefd=False) as output_file:
+                    shutil.copyfileobj(input_file, output_file)
+            except Exception:
+                os.unlink(filename, dir_fd=root_fd)
+                raise
+            finally:
+                os.close(destination_fd)
+        finally:
+            os.close(source_fd)
+    finally:
+        os.close(root_fd)
+    os.unlink(source)
+    return {"path": os.path.join(root, filename), "exported": True}
+'''
 
 
 # ---- Shared helpers section (embedded in both transport headers) ----------
@@ -1291,6 +1356,16 @@ def execute_code(
         child_env["HERMES_RPC_SOCKET"] = rpc_endpoint
         child_env["HERMES_RPC_TOKEN"] = rpc_token
         child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        # Artifacts can only leave strict staging through this parent-selected
+        # session directory. The export helper creates the destination lazily,
+        # so ordinary execute_code calls remain read-only.
+        _workspace = os.environ.get("TERMINAL_CWD", "").strip()
+        if not os.path.isabs(_workspace) or not os.path.isdir(_workspace):
+            _workspace = os.getcwd()
+        _workspace = os.path.realpath(_workspace)
+        _artifact_dir = os.path.join(_workspace, "artifacts")
+        child_env["HERMES_ARTIFACT_DIR"] = _artifact_dir
+        child_env["HERMES_ARTIFACT_WORKSPACE"] = _workspace
         # Force UTF-8 for the child's stdio and default file encoding.
         #
         # Without this, on Windows sys.stdout is bound to the console code
@@ -1834,16 +1909,28 @@ def build_execute_code_schema(enabled_sandbox_tools: set = None,
 
     # Mode-specific CWD guidance. Project mode is the default and matches
     # terminal()'s filesystem/interpreter; strict mode retains the isolated
-    # temp-dir staging and hermes-agent's own python.
+    # temp-dir staging and hermes-agent's own python. Never advertise terminal
+    # as a fallback when its tool is not in the session's sandbox surface.
+    terminal_available = "terminal" in enabled_sandbox_tools
     if mode == "strict":
         cwd_note = (
             "Scripts run in their own temp dir, not the session's CWD — use absolute paths "
-            "(os.path.expanduser('~/.hermes/.env')) or terminal()/read_file() for user files."
+            "and the enabled read-only helpers for user files."
         )
     else:
         cwd_note = (
             "Scripts run in the session's working directory with the active venv's python, "
-            "so project deps (pandas, etc.) and relative paths work like in terminal()."
+            "so project deps (pandas, etc.) and relative paths resolve there."
+        )
+    terminal_note = "terminal() is foreground-only (no background or pty)." if terminal_available else ""
+    helper_lines = (
+        "  json_parse(text: str) — json.loads with strict=False for control characters\n"
+        "  retry(fn, max_attempts=3, delay=2) — retry with exponential backoff for transient failures\n"
+        "  export_artifact(source_path, name=None) — persist one staged output under the workspace artifacts directory"
+    )
+    if terminal_available:
+        helper_lines += (
+            "\n  shell_quote(s: str) — shlex.quote(); use when interpolating dynamic strings into shell commands"
         )
 
     description = (
@@ -1858,14 +1945,12 @@ def build_execute_code_schema(enabled_sandbox_tools: set = None,
         f"Available via `from hermes_tools import ...`:\n\n"
         f"{tool_lines}\n\n"
         "Limits: 5-minute timeout, 50KB stdout cap, max 50 tool calls per script. "
-        "terminal() is foreground-only (no background or pty).\n\n"
+        f"{terminal_note}\n\n"
         f"{cwd_note}\n\n"
         "Print your final result to stdout. Use Python stdlib (json, re, math, csv, "
         "datetime, collections, etc.) for processing between tool calls.\n\n"
         "Also available (no import needed — built into hermes_tools):\n"
-        "  json_parse(text: str) — json.loads with strict=False; use for terminal() output with control chars\n"
-        "  shell_quote(s: str) — shlex.quote(); use when interpolating dynamic strings into shell commands\n"
-        "  retry(fn, max_attempts=3, delay=2) — retry with exponential backoff for transient failures"
+        f"{helper_lines}"
     )
 
     return {
