@@ -104,6 +104,25 @@ class TestGetAllSkillsDirs:
 
 
 class TestExternalSkillsInFindAll:
+    def test_skills_list_finds_external_without_local_dir(
+        self, tmp_path, external_skills_dir
+    ):
+        home = tmp_path / "empty-profile"
+        home.mkdir()
+        (home / "config.yaml").write_text(
+            f"skills:\n  external_dirs:\n    - {external_skills_dir}\n"
+        )
+
+        with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
+            from tools.skills_tool import skills_list
+
+            result = json.loads(skills_list())
+
+        assert [skill["name"] for skill in result["skills"]] == [
+            "my-external-skill"
+        ]
+        assert (home / "skills").is_dir()
+
     def test_external_skills_found(self, hermes_home, external_skills_dir):
         (hermes_home / "config.yaml").write_text(
             f"skills:\n  external_dirs:\n    - {external_skills_dir}\n"
